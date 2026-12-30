@@ -1,6 +1,8 @@
 package engine
 
 import (
+	"container/heap"
+	"fmt"
 	"maps"
 	"slices"
 	"sync"
@@ -62,11 +64,36 @@ func (s *unitSink) Emit(f finding.Finding) {
 			s.samples = append(s.samples, f.RuleID+": "+verr.Error())
 		}
 		return
-	case len(s.out.findings) >= s.maxF:
-		s.out.report.DroppedFindings++
+	case len(s.out.findings) < s.maxF:
+		s.out.findings = append(s.out.findings, f)
 		return
 	}
-	s.out.findings = append(s.out.findings, f)
+	// At the cap the lowest-ranked finding makes way. Keeping the first ones to
+	// arrive instead would let a flood of minor findings push out a critical
+	// one, and would leave the outcome to goroutine scheduling.
+	h := (*worstFirst)(&s.out.findings)
+	if s.out.report.DroppedFindings == 0 {
+		heap.Init(h)
+	}
+	s.out.report.DroppedFindings++
+	if finding.Compare(&f, &(*h)[0]) < 0 {
+		(*h)[0] = f
+		heap.Fix(h, 0)
+	}
+}
+
+// worstFirst is a heap of findings with the lowest-ranked one at the root.
+type worstFirst []finding.Finding
+
+func (h worstFirst) Len() int           { return len(h) }
+func (h worstFirst) Less(i, j int) bool { return finding.Compare(&h[i], &h[j]) > 0 }
+func (h worstFirst) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *worstFirst) Push(x any)        { *h = append(*h, x.(finding.Finding)) }
+func (h *worstFirst) Pop() any {
+	last := len(*h) - 1
+	f := (*h)[last]
+	*h = (*h)[:last]
+	return f
 }
 
 // Degrade implements Sink.
@@ -92,5 +119,12 @@ func (s *unitSink) seal() (batch, []string) {
 	b, samples := s.out, s.samples
 	s.out, s.samples = batch{}, nil
 	b.report.Findings = len(b.findings)
+	if n := b.report.DroppedFindings; n > 0 {
+		b.report.Degradations = append(b.report.Degradations, Degradation{
+			Scope:  s.name,
+			Reason: ReasonLimit,
+			Detail: fmt.Sprintf("%d lowest-ranked findings dropped at the limit of %d", n, s.maxF),
+		})
+	}
 	return b, samples
 }

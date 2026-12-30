@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -243,6 +244,41 @@ func TestFindingCap(t *testing.T) {
 	got := report(t, r, "noisy")
 	if got.Findings != 3 || got.DroppedFindings != 7 {
 		t.Errorf("kept=%d dropped=%d, want 3/7", got.Findings, got.DroppedFindings)
+	}
+}
+
+func TestFindingCapKeepsMostSevere(t *testing.T) {
+	var want []string
+	for run := range 20 {
+		r := mustRun(t, context.Background(), Options{MaxFindingsPerCollector: 5},
+			fake("noisy", func(_ context.Context, s Sink) error {
+				var wg sync.WaitGroup
+				for i := range 200 {
+					sev := finding.SeverityLow
+					if i%100 == 99 {
+						sev = finding.SeverityCritical
+					}
+					wg.Go(func() { s.Emit(mkFinding(fmt.Sprintf("r%d", i), sev)) })
+				}
+				wg.Wait()
+				return nil
+			}))
+		if n := r.CountAtLeast(finding.SeverityCritical); n != 2 {
+			t.Fatalf("kept %d critical findings, want 2", n)
+		}
+		var got []string
+		for _, f := range r.Findings {
+			got = append(got, f.RuleID)
+		}
+		if run == 0 {
+			want = got
+		} else if !slices.Equal(got, want) {
+			t.Fatalf("run %d kept %v, want %v", run, got, want)
+		}
+		rep := report(t, r, "noisy")
+		if rep.Status != StatusDegraded || rep.DroppedFindings != 195 {
+			t.Errorf("status=%s dropped=%d, want degraded/195", rep.Status, rep.DroppedFindings)
+		}
 	}
 }
 

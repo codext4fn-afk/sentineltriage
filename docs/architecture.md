@@ -67,7 +67,7 @@ Collectors are treated as untrusted producers. On `Emit` the sink:
 1. Deep-copies the finding's slices and maps, so a collector reusing its buffers cannot race with reporters.
 2. Stamps the collector name and engine, so a collector cannot attribute findings to another.
 3. Validates rule ID, severity, confidence, line ranges, evidence size, and every ATT&CK ID against `internal/attack`.
-4. Applies a per-collector finding cap (default 10,000) and gap cap (default 64).
+4. Applies a per-collector finding cap (default 10,000) and gap cap (default 64). At the finding cap the lowest-ranked findings are dropped, whatever order they arrived in, and the collector is marked `degraded`.
 
 Output is buffered per collector and handed to the aggregator once, by value. The aggregator is the only writer of the final result, which removes locking from the hot path and makes ordering a property of one final sort rather than of scheduling.
 
