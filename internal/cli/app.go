@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"slices"
+	"sync"
 	"time"
 
 	"github.com/codext4fn-afk/sentineltriage/internal/audit"
@@ -290,18 +292,24 @@ func writeReports(out config.Output, rc renderCtx) ([]string, error) {
 	if err := report.EnsureDir(out.Dir); err != nil {
 		return nil, err
 	}
-	var written []string
-	var errs []error
-	for _, format := range out.Formats {
-		w := writers[format]
-		path := filepath.Join(out.Dir, w.file)
-		err := report.WriteAtomic(path, report.FileMode, func(dst io.Writer) error { return w.write(dst, rc) })
-		if err != nil {
-			errs = append(errs, fmt.Errorf("%s report: %w", format, err))
-			continue
-		}
-		written = append(written, path)
+	// Each writer only reads the result and has its own file, so they run side
+	// by side; outcomes are collected in the configured order.
+	paths := make([]string, len(out.Formats))
+	errs := make([]error, len(out.Formats))
+	var wg sync.WaitGroup
+	for i, format := range out.Formats {
+		wg.Go(func() {
+			w := writers[format]
+			path := filepath.Join(out.Dir, w.file)
+			if err := report.WriteAtomic(path, report.FileMode, func(dst io.Writer) error { return w.write(dst, rc) }); err != nil {
+				errs[i] = fmt.Errorf("%s report: %w", format, err)
+				return
+			}
+			paths[i] = path
+		})
 	}
+	wg.Wait()
+	written := slices.DeleteFunc(paths, func(p string) bool { return p == "" })
 	return written, errors.Join(errs...)
 }
 
