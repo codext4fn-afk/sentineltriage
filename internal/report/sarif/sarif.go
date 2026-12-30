@@ -6,6 +6,8 @@ package sarif
 import (
 	"encoding/json"
 	"io"
+	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -252,19 +254,27 @@ func Write(w io.Writer, log Log) error {
 }
 
 // locate resolves a finding's SARIF artifact URI. abs reports an absolute
-// path, which must not carry a uriBaseId. A finding with no path at all gets a
-// synthesized opaque location so the result stays schema-valid.
+// URI, which must not carry a uriBaseId. A finding with no path at all gets a
+// synthesized opaque location so the result stays schema-valid. Paths are
+// percent-encoded: a "#" or a space in a file name is not legal in a URI.
 func locate(f *finding.Finding) (uri string, abs bool, ok bool) {
 	p := f.Location.Path
 	switch {
 	case p == "":
 		return "sentinel://host/" + sanitize(f.Collector), true, true
 	case strings.HasPrefix(p, "/"):
-		return "file://" + p, true, true
+		return (&url.URL{Scheme: "file", Path: p}).String(), true, true
+	case drivePath.MatchString(p):
+		return (&url.URL{Scheme: "file", Path: "/" + strings.ReplaceAll(p, `\`, "/")}).String(), true, true
+	case f.Engine == finding.EngineHost:
+		// A registry key such as HKLM\Software\... is not a file.
+		return (&url.URL{Scheme: "sentinel", Host: "host", Path: "/" + strings.ReplaceAll(p, `\`, "/")}).String(), true, true
 	default:
-		return strings.TrimPrefix(p, "./"), false, true
+		return (&url.URL{Path: strings.TrimPrefix(p, "./")}).String(), false, true
 	}
 }
+
+var drivePath = regexp.MustCompile(`^[A-Za-z]:[\\/]`)
 
 func regionOf(l finding.Location) *region {
 	if l.StartLine <= 0 {

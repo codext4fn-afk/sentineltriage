@@ -181,3 +181,24 @@ func TestDeterministicOutput(t *testing.T) {
 		t.Error("SARIF output is not byte-identical across builds")
 	}
 }
+
+func TestLocateEncodesURIs(t *testing.T) {
+	for _, tc := range []struct {
+		engine    finding.Engine
+		path, uri string
+		abs       bool
+	}{
+		{finding.EngineAudit, "deploy/pod.yaml", "deploy/pod.yaml", false},
+		{finding.EngineAudit, "./a b/#1 100%.yaml", "a%20b/%231%20100%25.yaml", false},
+		{finding.EngineAudit, "a:b.yaml", "./a:b.yaml", false},
+		{finding.EngineAudit, "/srv/x y.yaml", "file:///srv/x%20y.yaml", true},
+		{finding.EngineAudit, "C:/src/p.yaml", "file:///C:/src/p.yaml", true},
+		{finding.EngineHost, `C:\Windows\System32\Tasks\My Task`, "file:///C:/Windows/System32/Tasks/My%20Task", true},
+		{finding.EngineHost, `HKLM\Software\Windows NT`, "sentinel://host/HKLM/Software/Windows%20NT", true},
+	} {
+		uri, abs, _ := locate(&finding.Finding{Engine: tc.engine, Location: finding.Location{Path: tc.path}})
+		if uri != tc.uri || abs != tc.abs {
+			t.Errorf("locate(%q) = %q, %v; want %q, %v", tc.path, uri, abs, tc.uri, tc.abs)
+		}
+	}
+}
