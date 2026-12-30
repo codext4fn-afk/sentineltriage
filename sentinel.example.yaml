@@ -22,7 +22,7 @@ engines:
   audit:
     enabled: true
     paths: ["."]
-    max_file_bytes: 2097152   # 2 MiB; larger files are recorded as skipped
+    max_file_bytes: 2097152   # 2 MiB; larger files are truncated and recorded as a gap
     exclude: ["**/*.min.js", "testdata"]
 
 output:

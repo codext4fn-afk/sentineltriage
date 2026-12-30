@@ -104,6 +104,12 @@ func DefaultFactories() map[finding.Engine]Factory {
 		},
 		finding.EngineAudit: func(cfg *config.Config, _ *slog.Logger) ([]engine.Collector, error) {
 			ae := cfg.Engines.Audit
+			// A mistyped path would otherwise audit nothing and pass the gate.
+			for _, p := range ae.Paths {
+				if _, err := os.Stat(p); err != nil {
+					return nil, fmt.Errorf("audit path: %w", err)
+				}
+			}
 			return []engine.Collector{audit.New(audit.Config{
 				Roots:        ae.Paths,
 				MaxFileBytes: ae.MaxFileBytes,

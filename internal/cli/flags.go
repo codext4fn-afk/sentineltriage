@@ -92,7 +92,7 @@ func parseFlags(args []string, stderr io.Writer) (*flags, error) {
 	fs.BoolVar(&f.sarifIncludeHost, "sarif-include-host", false, "include host-engine findings in the SARIF file")
 	fs.StringVarP(&f.stdoutFormat, "format", "f", stdoutSummary, "stdout format: summary, json, none")
 	fs.StringVar(&f.hostRoot, "host-root", "", "audit a mounted Linux filesystem at `DIR` instead of the live host")
-	fs.Int64Var(&f.maxFileBytes, "max-file-bytes", 0, "skip audited files larger than `N` bytes")
+	fs.Int64Var(&f.maxFileBytes, "max-file-bytes", 0, "analyze at most `N` bytes of each audited file")
 	fs.StringVar(&f.logLevel, "log-level", "warn", "diagnostic log level: debug, info, warn, error")
 	fs.StringVar(&f.logFormat, "log-format", "auto", "diagnostic log format on stderr: auto, text, json")
 	fs.BoolVarP(&f.quiet, "quiet", "q", false, "suppress progress and summary output")

@@ -85,16 +85,22 @@ flowchart TD
     L -- yes --> REC["record skip"]
     L -- no --> S{"any analyzer Applies(rel)?"}
     S -- no --> IGN["ignore without opening"]
-    S -- yes --> H["read 8 KiB head"]
+    S -- yes --> Q["worker pool"] --> H["read 8 KiB head"]
     H --> B{"NUL byte?"}
     B -- yes --> REC
     B -- no --> R["read rest up to max_file_bytes"]
-    R --> Q["worker pool"] --> A["Analyze"]
+    R --> A["Analyze"]
 ```
 
-`Analyzer.Applies` takes only the scan-relative path and is evaluated before a file is opened. On the Go 1.27 toolchain tree (15,636 files) the analyzers select 67 files, so the scan never opens the other 15,569. This matters most on Windows, where antivirus filters inspect every open.
+`Analyzer.Applies` takes only the scan-relative path and is evaluated before a file is opened. On the Go 1.27 toolchain tree (15,636 files) the analyzers select 67 files, so the scan never opens the other 15,569. This matters most on Windows, where antivirus filters inspect every open. The workers open the files, so slow opens run in parallel and do not hold up the walk.
 
-Symlinks are never followed. A link inside the scanned tree could point at `/etc` or a sibling checkout and pull unrelated content into the report.
+A panic in an analyzer costs the file it was reading, which is recorded as a gap. The engine's `recover()` cannot do this, because it only covers the goroutine that called `Run`.
+
+YAML parsing dominates the cost of an audit, so the Kubernetes analyzer first looks for a `kind` that could name a workload and parses only the files that have one. The check errs toward parsing, and a fuzz test holds it to never ruling out a file in which the parser finds a workload.
+
+Paths are reported relative to the working directory when a scan root lies inside it, which is what SARIF consumers resolve against the checkout. A scan root may itself be a file or a symlink.
+
+Symlinks below a scan root are never followed. A link inside the scanned tree could point at `/etc` or a sibling checkout and pull unrelated content into the report.
 
 ## Host engine
 

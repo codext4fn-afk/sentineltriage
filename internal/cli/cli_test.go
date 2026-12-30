@@ -232,3 +232,11 @@ func TestPOSIXFlagForms(t *testing.T) {
 		}
 	}
 }
+
+func TestAuditPathMustExist(t *testing.T) {
+	h := newHarness(t)
+	h.app.Factories = DefaultFactories()
+	if code := h.run(t, "--report", "none", filepath.Join(h.dir, "typo")); code != ExitUsage {
+		t.Errorf("exit = %d, want %d for a path that does not exist", code, ExitUsage)
+	}
+}

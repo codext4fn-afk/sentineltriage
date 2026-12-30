@@ -98,7 +98,7 @@ Options:
       --sarif-include-host           include host-engine findings in the SARIF file
   -f, --format string                stdout format: summary, json, none (default "summary")
       --host-root DIR                audit a mounted Linux filesystem at DIR instead of the live host
-      --max-file-bytes N             skip audited files larger than N bytes
+      --max-file-bytes N             analyze at most N bytes of each audited file
       --log-level string             diagnostic log level: debug, info, warn, error (default "warn")
       --log-format string            diagnostic log format on stderr: auto, text, json (default "auto")
   -q, --quiet                        suppress progress and summary output
@@ -122,7 +122,7 @@ Options:
 |-----:|---------|
 | 0 | No findings at or above `--fail-on` (default `high`) |
 | 1 | Findings at or above `--fail-on` |
-| 2 | Invalid flags, configuration, or host root |
+| 2 | Invalid flags, configuration, audit path, or host root |
 | 3 | Nothing was observed, or a report could not be written |
 | 4 | Coverage below `--min-coverage` (opt-in) |
 | 130 | Interrupted. A partial report marked `interrupted` is still written |
@@ -194,7 +194,7 @@ ATT&CK IDs are validated at runtime against a table pinned to ATT&CK Enterprise 
 
 ## Coverage
 
-Each collector reports a status (`ok`, `degraded`, `timeout`, `failed`, `unsupported`, ...) and the locations it could not read. Coverage is the weighted share of collectors that completed: `ok` counts 1, `degraded` 0.5, anything else 0, and `unsupported` is excluded. An empty result is only meaningful next to that list, so both appear in every output format. `--min-coverage` turns low coverage into exit code 4.
+Each collector reports a status (`ok`, `degraded`, `timeout`, `failed`, `unsupported`, ...) and the locations it could not read. Coverage is the weighted share of collectors that completed: `ok` counts 1, `degraded` 0.5, anything else 0, and `unsupported` is excluded. A file larger than `--max-file-bytes` is analyzed up to that size and listed as a `resource_limit` gap. An empty result is only meaningful next to that list, so both appear in every output format. `--min-coverage` turns low coverage into exit code 4.
 
 ## Configuration
 

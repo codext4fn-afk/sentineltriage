@@ -136,6 +136,57 @@ func (r *recordingAnalyzer) Analyze(f walker.File, _ func(finding.Finding)) {
 	r.seen = append(r.seen, f.Rel)
 }
 
+type panickyAnalyzer struct{}
+
+func (panickyAnalyzer) Name() string        { return "panicky" }
+func (panickyAnalyzer) Applies(string) bool { return true }
+func (panickyAnalyzer) Analyze(f walker.File, emit func(finding.Finding)) {
+	if f.Rel == "bad" {
+		panic("boom")
+	}
+	emit(finding.Finding{RuleID: "r", Location: finding.Location{Path: f.Rel}})
+}
+
+func TestCollectorContainsAnalyzerPanic(t *testing.T) {
+	root := writeTree(t, map[string]string{"bad": "x", "good": "x"})
+	s := &capturingSink{}
+	if err := New(Config{Roots: []string{root}, Analyzers: []Analyzer{panickyAnalyzer{}}}).Run(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.findings) != 1 || s.findings[0].Location.Path != "good" {
+		t.Errorf("findings = %+v, want the one from good", s.findings)
+	}
+	if len(s.degrades) != 1 || s.degrades[0].Scope != "bad" {
+		t.Errorf("gaps = %+v, want one for bad", s.degrades)
+	}
+}
+
+func TestCollectorReportsTruncation(t *testing.T) {
+	root := writeTree(t, map[string]string{"p.yaml": "kind: Pod\nspec:\n  hostPID: true\n"})
+	s := &capturingSink{}
+	if err := New(Config{Roots: []string{root}, MaxFileBytes: 12}).Run(context.Background(), s); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.degrades) != 1 || s.degrades[0].Reason != engine.ReasonLimit {
+		t.Errorf("gaps = %+v, want one resource_limit", s.degrades)
+	}
+}
+
+func TestCollectorFailsWhenNoRootIsReadable(t *testing.T) {
+	root := writeTree(t, map[string]string{"Dockerfile": "FROM x:1\n"})
+	gone := filepath.Join(root, "gone")
+	if err := New(Config{Roots: []string{gone}}).Run(context.Background(), &capturingSink{}); err == nil {
+		t.Error("a scan with no readable root returned nil")
+	}
+	s := &capturingSink{}
+	if err := New(Config{Roots: []string{gone, root}}).Run(context.Background(), s); err != nil {
+		t.Errorf("one readable root is enough, got %v", err)
+	}
+	if len(s.degrades) != 1 {
+		t.Errorf("gaps = %+v, want one for the missing root", s.degrades)
+	}
+}
+
 func itoa(i int) string {
 	if i == 0 {
 		return "0"

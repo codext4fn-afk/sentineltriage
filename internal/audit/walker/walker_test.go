@@ -28,10 +28,20 @@ func writeTree(t *testing.T, files map[string]string) string {
 func collect(t *testing.T, opts Options) (map[string]File, *Result) {
 	t.Helper()
 	got := map[string]File{}
-	res, err := Walk(context.Background(), opts, func(f File) error { got[f.Rel] = f; return nil })
+	var skipped []Skip
+	res, err := Walk(context.Background(), opts, func(tg Target) error {
+		f, skip := tg.Read()
+		if skip != nil {
+			skipped = append(skipped, *skip)
+			return nil
+		}
+		got[f.Rel] = f
+		return nil
+	})
 	if err != nil {
 		t.Fatalf("Walk: %v", err)
 	}
+	res.Skipped = append(res.Skipped, skipped...)
 	return got, res
 }
 
@@ -122,18 +132,12 @@ func TestWalkDoesNotFollowSymlinks(t *testing.T) {
 	}
 }
 
-func TestWalkSelectSkipsBeforeOpening(t *testing.T) {
+func TestWalkSelectFiltersTargets(t *testing.T) {
 	root := writeTree(t, map[string]string{"Dockerfile": "FROM x", "notes.txt": "n"})
-	// An unreadable file proves Select runs before open: if it were opened,
-	// the walk would record a read-error Skip for it.
-	locked := filepath.Join(root, "locked.bin")
-	if err := os.WriteFile(locked, []byte("x"), 0o000); err != nil {
-		t.Fatal(err)
-	}
 	var seen []string
 	res, err := Walk(context.Background(), Options{Roots: []string{root}, Select: func(rel string) bool {
 		return rel == "Dockerfile"
-	}}, func(f File) error { seen = append(seen, f.Rel); return nil })
+	}}, func(tg Target) error { seen = append(seen, tg.Rel); return nil })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,7 +165,7 @@ func TestWalkCancellation(t *testing.T) {
 	root := writeTree(t, map[string]string{"a.conf": "1", "b.conf": "2", "c.conf": "3"})
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, err := Walk(ctx, Options{Roots: []string{root}}, func(File) error { return nil })
+	_, err := Walk(ctx, Options{Roots: []string{root}}, func(Target) error { return nil })
 	if err == nil {
 		t.Error("cancelled walk returned nil error")
 	}
@@ -171,5 +175,98 @@ func TestWalkMissingRootRecorded(t *testing.T) {
 	_, res := collect(t, Options{Roots: []string{filepath.Join(t.TempDir(), "absent")}})
 	if len(res.Skipped) == 0 {
 		t.Error("missing root produced no skip record")
+	}
+}
+
+func rels(got map[string]File) []string {
+	var out []string
+	for k := range got {
+		out = append(out, k)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func TestWalkFileAsRoot(t *testing.T) {
+	root := writeTree(t, map[string]string{"Dockerfile": "FROM alpine"})
+	got, _ := collect(t, Options{Roots: []string{filepath.Join(root, "Dockerfile")}})
+	if want := []string{"Dockerfile"}; !slices.Equal(rels(got), want) {
+		t.Errorf("selected %v, want %v", rels(got), want)
+	}
+}
+
+func TestWalkFollowsSymlinkedRoot(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation needs privilege on Windows")
+	}
+	root := writeTree(t, map[string]string{"real/Dockerfile": "FROM alpine"})
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(filepath.Join(root, "real"), link); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := collect(t, Options{Roots: []string{link}})
+	if want := []string{"Dockerfile"}; !slices.Equal(rels(got), want) {
+		t.Errorf("selected %v, want %v", rels(got), want)
+	}
+}
+
+func TestWalkReportsPathsFromWorkingDirectory(t *testing.T) {
+	root := writeTree(t, map[string]string{"infra/a/Dockerfile": "x", "infra/b/Dockerfile": "x"})
+	t.Chdir(root)
+	for _, tc := range []struct {
+		roots, want []string
+	}{
+		{[]string{"."}, []string{"infra/a/Dockerfile", "infra/b/Dockerfile"}},
+		{[]string{"infra/"}, []string{"infra/a/Dockerfile", "infra/b/Dockerfile"}},
+		{[]string{"infra/a", "infra/b"}, []string{"infra/a/Dockerfile", "infra/b/Dockerfile"}},
+		{[]string{"./infra/a/Dockerfile"}, []string{"infra/a/Dockerfile"}},
+	} {
+		if got, _ := collect(t, Options{Roots: tc.roots}); !slices.Equal(rels(got), tc.want) {
+			t.Errorf("roots %v: selected %v, want %v", tc.roots, rels(got), tc.want)
+		}
+	}
+}
+
+func TestWalkKeepsOutsideRootsApart(t *testing.T) {
+	a := writeTree(t, map[string]string{"Dockerfile": "x"})
+	b := writeTree(t, map[string]string{"Dockerfile": "x"})
+	if got, _ := collect(t, Options{Roots: []string{a, b}}); len(got) != 2 {
+		t.Errorf("selected %v, want one Dockerfile per root", rels(got))
+	}
+}
+
+func TestExcludePatterns(t *testing.T) {
+	for _, tc := range []struct {
+		pattern, rel string
+		want         bool
+	}{
+		{"testdata", "a/testdata", true},
+		{"testdata/", "a/testdata", true},
+		{"testdata", "a/testdata2", false},
+		{"*.min.js", "a/b/app.min.js", true},
+		{"deploy/*.yaml", "deploy/a.yaml", true},
+		{"deploy/*.yaml", "x/deploy/a.yaml", false},
+		{"**/*.min.js", "app.min.js", true},
+		{"**/deploy/*.yaml", "deploy/a.yaml", true},
+		{"**/deploy/*.yaml", "x/y/deploy/a.yaml", true},
+		{"**/deploy/*.yaml", "x/y/deploy/z/a.yaml", false},
+		{"*", ".", false},
+	} {
+		if got := newMatcher([]string{tc.pattern}).match(tc.rel); got != tc.want {
+			t.Errorf("pattern %q on %q = %v, want %v", tc.pattern, tc.rel, got, tc.want)
+		}
+	}
+}
+
+func TestReadSizes(t *testing.T) {
+	const limit = 3 * sniffBytes
+	for _, size := range []int{0, 1, sniffBytes - 1, sniffBytes, sniffBytes + 1, limit - 1, limit, limit + 1, 2 * limit} {
+		body := strings.Repeat("x", size)
+		root := writeTree(t, map[string]string{"f": body})
+		got, _ := collect(t, Options{Roots: []string{root}, MaxFileBytes: limit})
+		f := got["f"]
+		if want := body[:min(size, limit)]; string(f.Content) != want || f.Truncated != (size > limit) {
+			t.Errorf("size %d: read %d bytes, truncated=%v", size, len(f.Content), f.Truncated)
+		}
 	}
 }
