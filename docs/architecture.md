@@ -114,7 +114,7 @@ Symlinks below a scan root are never followed. A link inside the scanned tree co
 
 Both collectors read configuration only. Neither reads another process's memory or environment.
 
-The Windows collector separates collection from analysis behind a `Source` interface. Analysis is portable and tested on every OS with a fake source; the registry and filesystem source compiles only on Windows. The Linux collector reads through an `fs.FS` rooted at `/`, which tests replace with `fstest.MapFS`.
+The Windows collector separates collection from analysis behind a `Source` interface. Analysis is portable and tested on every OS with a fake source; the registry and filesystem source compiles only on Windows. The Linux collector reads through an `fs.FS` rooted at `/`, which tests replace with `fstest.MapFS`. With `--host-root` it reads through a filesystem that resolves symlinks against the image, as a chrooted process would, so an absolute link in the image cannot lead to a file on the machine running the triage.
 
 ## Exit code
 

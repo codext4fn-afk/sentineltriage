@@ -10,11 +10,14 @@ package linuxpersist
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"regexp"
-	"sort"
+	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/codext4fn-afk/sentineltriage/internal/engine"
@@ -29,11 +32,21 @@ const maxFileBytes = 1 << 20
 // Collector audits persistence configuration under its root.
 type Collector struct {
 	root fs.FS
+	// image, if set, is a directory to use as root for the length of a run.
+	image string
+	// noModes is set when file modes carry no Unix permissions.
+	noModes bool
 }
 
-// New returns a collector rooted at the live filesystem. os.DirFS is confined
-// to the given root, so glob and open cannot traverse above "/".
+// New returns a collector rooted at the live filesystem.
 func New() *Collector { return FromFS(os.DirFS("/")) }
+
+// FromImage returns a collector over a Linux filesystem mounted at dir. On
+// Windows every file appears world-writable, so the permission checks, which
+// would flag all of them, are left out.
+func FromImage(dir string) *Collector {
+	return &Collector{image: dir, noModes: runtime.GOOS == "windows"}
+}
 
 // FromFS builds a collector over an arbitrary filesystem root, used by tests
 // and by New.
@@ -47,12 +60,28 @@ func (c *Collector) Engine() finding.Engine { return finding.EngineHost }
 
 // tempExec flags commands that run from world-writable staging directories, a
 // recurring trait of persistence implants.
-var tempExec = regexp.MustCompile(`(^|[\s=:"'])(/tmp/|/dev/shm/|/var/tmp/)`)
+// The path may follow one of systemd's Exec prefixes, as in ExecStart=-/tmp/x.
+var tempExec = regexp.MustCompile(`(^|[\s=:"'@+!|-])(/tmp/|/dev/shm/|/var/tmp/)`)
+
+// redirect matches an output redirection. Logging to /tmp is not running from it.
+var redirect = regexp.MustCompile(`\d*&?>{1,2}\|?\s*[^\s;&|<>()]+`)
+
+func runsFromTemp(cmd string) bool {
+	return tempExec.MatchString(redirect.ReplaceAllString(cmd, " "))
+}
 
 // Run implements engine.Collector. Each probe is independent: a permission
 // error on one path is recorded as a coverage gap and the audit proceeds, so a
 // non-root run still reports everything it can read.
 func (c *Collector) Run(ctx context.Context, sink engine.Sink) error {
+	if c.image != "" {
+		root, err := os.OpenRoot(c.image)
+		if err != nil {
+			return err
+		}
+		defer root.Close()
+		c = &Collector{root: imageFS{root}, noModes: c.noModes}
+	}
 	for _, probe := range []func(context.Context, engine.Sink){
 		c.checkPreload,
 		c.checkCron,
@@ -70,19 +99,20 @@ func (c *Collector) Run(ctx context.Context, sink engine.Sink) error {
 // a shared object into every dynamically linked process and is a canonical
 // userland-rootkit persistence and hooking mechanism.
 func (c *Collector) checkPreload(_ context.Context, sink engine.Sink) {
-	const path = "etc/ld.so.preload"
-	data, _, err := c.read(path)
-	if degraded(sink, path, err) || data == nil {
+	const file = "etc/ld.so.preload"
+	data, _, ok := c.read(sink, file)
+	if !ok {
 		return
 	}
 	for _, line := range nonEmptyLines(string(data)) {
+		line = finding.Truncate(line, 1024)
 		sink.Emit(finding.Finding{
 			RuleID:      "host.persistence.ld-preload",
 			Title:       "Library injected globally via /etc/ld.so.preload",
 			Severity:    finding.SeverityHigh,
 			Confidence:  finding.ConfidenceMedium,
 			Techniques:  []string{"T1574.006"},
-			Location:    finding.Location{Path: "/" + path, Artifact: line},
+			Location:    finding.Location{Path: "/" + file, Artifact: line},
 			Evidence:    map[string]string{"preloaded": line},
 			Remediation: "Confirm this library is expected. /etc/ld.so.preload loads a shared object into every process and is frequently used by userland rootkits; an unexplained entry warrants investigation.",
 		})
@@ -92,16 +122,16 @@ func (c *Collector) checkPreload(_ context.Context, sink engine.Sink) {
 // checkCron scans the system crontab and drop-in directory for jobs that
 // execute from world-writable staging paths.
 func (c *Collector) checkCron(ctx context.Context, sink engine.Sink) {
-	paths := append([]string{"etc/crontab"}, c.glob("etc/cron.d/*")...)
+	paths := append([]string{"etc/crontab"}, c.list(sink, "etc/cron.d")...)
 	for _, p := range paths {
 		if ctx.Err() != nil {
 			return
 		}
-		data, info, err := c.read(p)
-		if degraded(sink, p, err) || data == nil {
+		data, info, ok := c.read(sink, p)
+		if !ok {
 			continue
 		}
-		if info != nil && worldWritable(info) {
+		if c.writable(info) {
 			sink.Emit(mkFile("host.persistence.cron-writable",
 				"Cron file is writable by non-owners",
 				finding.SeverityMedium, finding.ConfidenceHigh, "T1053.003", p,
@@ -112,7 +142,7 @@ func (c *Collector) checkCron(ctx context.Context, sink engine.Sink) {
 			if line == "" || strings.HasPrefix(line, "#") {
 				continue
 			}
-			if tempExec.MatchString(line) {
+			if runsFromTemp(line) {
 				sink.Emit(mkLine("host.persistence.cron-temp-exec",
 					"Cron job executes from a world-writable directory",
 					finding.SeverityMedium, finding.ConfidenceMedium, "T1053.003", p, i+1, clip(line),
@@ -125,14 +155,12 @@ func (c *Collector) checkCron(ctx context.Context, sink engine.Sink) {
 // checkSystemd scans system unit and timer files for staging-path execution
 // and weak permissions.
 func (c *Collector) checkSystemd(ctx context.Context, sink engine.Sink) {
-	units := c.glob("etc/systemd/system/*.service")
-	timers := c.glob("etc/systemd/system/*.timer")
-	for _, p := range append(units, timers...) {
+	for _, p := range c.list(sink, "etc/systemd/system", ".service", ".timer") {
 		if ctx.Err() != nil {
 			return
 		}
-		data, info, err := c.read(p)
-		if degraded(sink, p, err) || data == nil {
+		data, info, ok := c.read(sink, p)
+		if !ok {
 			continue
 		}
 		isTimer := strings.HasSuffix(p, ".timer")
@@ -140,21 +168,17 @@ func (c *Collector) checkSystemd(ctx context.Context, sink engine.Sink) {
 		if isTimer {
 			technique = "T1053.006"
 		}
-		if info != nil && worldWritable(info) {
+		if c.writable(info) {
 			sink.Emit(mkFile("host.persistence.unit-writable",
 				"systemd unit file is writable by non-owners",
 				finding.SeverityMedium, finding.ConfidenceHigh, technique, p,
 				"Restrict the unit file to root ownership and 0644; a writable unit lets a local user alter what runs at boot or on a timer."))
 		}
-		for i, line := range strings.Split(string(data), "\n") {
-			trimmed := strings.TrimSpace(line)
-			if !strings.HasPrefix(trimmed, "Exec") {
-				continue
-			}
-			if tempExec.MatchString(trimmed) {
+		for _, l := range unitLines(string(data)) {
+			if strings.HasPrefix(l.text, "Exec") && runsFromTemp(l.text) {
 				sink.Emit(mkLine("host.persistence.unit-temp-exec",
 					"systemd unit executes from a world-writable directory",
-					finding.SeverityMedium, finding.ConfidenceMedium, technique, p, i+1, clip(trimmed),
+					finding.SeverityMedium, finding.ConfidenceMedium, technique, p, l.num, clip(l.text),
 					"A unit whose ExecStart runs from /tmp, /var/tmp, or /dev/shm is atypical and a known persistence-staging pattern; confirm the unit is legitimate."))
 			}
 		}
@@ -163,27 +187,49 @@ func (c *Collector) checkSystemd(ctx context.Context, sink engine.Sink) {
 
 // --- fs helpers ---
 
-func (c *Collector) read(path string) ([]byte, fs.FileInfo, error) {
-	f, err := c.root.Open(path)
-	if err != nil {
-		return nil, nil, err
+// read returns the content of a regular file. ok is false when there is nothing
+// to inspect; if that is because the file could not be read, the gap is
+// recorded. The type is checked before opening, because opening a FIFO planted
+// in cron.d would block until the deadline and take the other checks with it.
+// It also passes over masked units, which are links to /dev/null.
+func (c *Collector) read(sink engine.Sink, name string) (data []byte, info fs.FileInfo, ok bool) {
+	info, err := fs.Stat(c.root, name)
+	if degraded(sink, name, err) || !info.Mode().IsRegular() {
+		return nil, nil, false
+	}
+	f, err := c.root.Open(name)
+	if degraded(sink, name, err) {
+		return nil, nil, false
 	}
 	defer f.Close()
-	info, _ := f.Stat()
-	data, err := io.ReadAll(io.LimitReader(f, maxFileBytes))
-	if err != nil {
-		return nil, info, err
+	data, err = io.ReadAll(io.LimitReader(f, maxFileBytes+1))
+	if degraded(sink, name, err) {
+		return nil, nil, false
 	}
-	return data, info, nil
+	if len(data) > maxFileBytes {
+		data = data[:maxFileBytes]
+		sink.Degrade(engine.Degradation{
+			Scope:  "/" + name,
+			Reason: engine.ReasonLimit,
+			Detail: fmt.Sprintf("only the first %d bytes were analyzed", maxFileBytes),
+		})
+	}
+	return data, info, true
 }
 
-func (c *Collector) glob(pattern string) []string {
-	m, err := fs.Glob(c.root, pattern)
-	if err != nil {
-		return nil
+// list returns the paths in dir whose names end in one of the suffixes, or all
+// of them if none are given, sorted by name. fs.Glob is not used because it
+// ignores I/O errors, and an unreadable cron.d is a gap, not an empty one.
+func (c *Collector) list(sink engine.Sink, dir string, suffixes ...string) []string {
+	entries, err := fs.ReadDir(c.root, dir)
+	degraded(sink, dir, err)
+	var out []string
+	for _, e := range entries {
+		if len(suffixes) == 0 || slices.Contains(suffixes, path.Ext(e.Name())) {
+			out = append(out, path.Join(dir, e.Name()))
+		}
 	}
-	sort.Strings(m)
-	return m
+	return out
 }
 
 // degraded converts a read error into a coverage record. A missing file is
@@ -199,9 +245,35 @@ func degraded(sink engine.Sink, path string, err error) bool {
 	return true
 }
 
-func worldWritable(info fs.FileInfo) bool {
-	// Group- or other-writable: anyone outside the owner can tamper.
-	return info.Mode().Perm()&0o022 != 0
+// writable reports whether anyone besides the owner can modify the file.
+func (c *Collector) writable(info fs.FileInfo) bool {
+	return !c.noModes && info.Mode().Perm()&0o022 != 0
+}
+
+type unitLine struct {
+	num  int // 1-based, of the first physical line
+	text string
+}
+
+// unitLines splits a unit file into logical lines: a trailing backslash joins
+// the next line, and comments in between are dropped, as systemd does.
+func unitLines(s string) []unitLine {
+	var out []unitLine
+	open := false
+	for i, l := range strings.Split(s, "\n") {
+		l = strings.TrimSpace(l)
+		if l == "" && !open || strings.HasPrefix(l, "#") || strings.HasPrefix(l, ";") {
+			continue
+		}
+		l, more := strings.CutSuffix(l, "\\")
+		if open {
+			out[len(out)-1].text += " " + l
+		} else {
+			out = append(out, unitLine{i + 1, l})
+		}
+		open = more
+	}
+	return out
 }
 
 func nonEmptyLines(s string) []string {
@@ -218,7 +290,7 @@ func clip(s string) string {
 	const max = 160
 	s = strings.Join(strings.Fields(s), " ")
 	if len(s) > max {
-		return s[:max] + "…"
+		return finding.Truncate(s, max) + "…"
 	}
 	return s
 }

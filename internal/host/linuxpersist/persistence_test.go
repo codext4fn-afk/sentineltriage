@@ -3,6 +3,7 @@ package linuxpersist
 import (
 	"context"
 	"io/fs"
+	"strings"
 	"sync"
 	"testing"
 	"testing/fstest"
@@ -127,6 +128,51 @@ func TestCancellation(t *testing.T) {
 	err := FromFS(fstest.MapFS{"etc/crontab": &fstest.MapFile{Data: []byte("x")}}).Run(ctx, &sink{})
 	if err == nil {
 		t.Error("cancelled run returned nil")
+	}
+}
+
+func TestUnreadableDirectoryBecomesGap(t *testing.T) {
+	s := scan(t, denyFS{inner: fstest.MapFS{
+		"etc/cron.d/x": &fstest.MapFile{Data: []byte("* * * * * root /tmp/x\n")},
+	}, deny: "etc/cron.d"})
+	if len(s.d) != 1 || s.d[0].Scope != "/etc/cron.d" || s.d[0].Reason != engine.ReasonPermission {
+		t.Errorf("gaps = %+v, want one for /etc/cron.d", s.d)
+	}
+}
+
+func TestOversizeFileBecomesGap(t *testing.T) {
+	body := strings.Repeat("#", maxFileBytes) + "\n* * * * * root /tmp/x\n"
+	s := scan(t, fstest.MapFS{"etc/crontab": &fstest.MapFile{Data: []byte(body)}})
+	if len(s.d) != 1 || s.d[0].Reason != engine.ReasonLimit {
+		t.Errorf("gaps = %+v, want one resource_limit", s.d)
+	}
+}
+
+func TestRunsFromTemp(t *testing.T) {
+	for cmd, want := range map[string]bool{
+		"ExecStart=/tmp/x":                            true,
+		"ExecStart=-/tmp/x":                           true,
+		"ExecStart=@+!!/dev/shm/x":                    true,
+		`ExecStart=/bin/sh -c "/var/tmp/x"`:           true,
+		"* * * * * root /usr/bin/job > /tmp/log 2>&1": false,
+		"* * * * * root /usr/bin/job >>/tmp/log":      false,
+		"* * * * * root /usr/bin/job &>/tmp/log":      false,
+		"* * * * * root x >/tmp/a; /tmp/a":            true,
+		"* * * * * root x >/tmp/a&&/tmp/b && /tmp/a":  true,
+		"* * * * * root /usr/bin/job":                 false,
+		"* * * * * root /srv/tmp/job":                 false,
+	} {
+		if got := runsFromTemp(cmd); got != want {
+			t.Errorf("runsFromTemp(%q) = %v, want %v", cmd, got, want)
+		}
+	}
+}
+
+func TestUnitContinuationLines(t *testing.T) {
+	body := "[Service]\nExecStart=/bin/sh \\\n# note\n  /tmp/x\nUser=nobody\n"
+	s := scan(t, fstest.MapFS{"etc/systemd/system/a.service": &fstest.MapFile{Data: []byte(body)}})
+	if f := rule(s, "host.persistence.unit-temp-exec"); f == nil || f.Location.StartLine != 2 {
+		t.Errorf("finding = %+v, want one on line 2", f)
 	}
 }
 

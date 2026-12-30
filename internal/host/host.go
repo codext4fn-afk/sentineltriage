@@ -27,7 +27,7 @@ func Collectors(root string) ([]engine.Collector, error) {
 	if !st.IsDir() {
 		return nil, fmt.Errorf("host root %s is not a directory", root)
 	}
-	return []engine.Collector{linuxpersist.FromFS(os.DirFS(root))}, nil
+	return []engine.Collector{linuxpersist.FromImage(root)}, nil
 }
 
 // unsupported reports an ErrUnsupported coverage gap.
