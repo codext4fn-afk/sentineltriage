@@ -41,12 +41,12 @@ func has(fs []finding.Finding, rule string) *finding.Finding {
 
 func TestDockerfileApplies(t *testing.T) {
 	d := Dockerfile{}
-	for _, name := range []string{"Dockerfile", "api.Dockerfile", "Dockerfile.ci", "Containerfile"} {
+	for _, name := range []string{"Dockerfile", "api.Dockerfile", "Dockerfile.ci", "Containerfile", "dockerfile", "api.dockerfile"} {
 		if !d.Applies(name) {
 			t.Errorf("%s should apply", name)
 		}
 	}
-	for _, name := range []string{"dockerfile.md", "notes.txt", "k8s.yaml"} {
+	for _, name := range []string{"dockerfile.md", "dockerfile.go", "notes.txt", "k8s.yaml"} {
 		if d.Applies(name) {
 			t.Errorf("%s should not apply", name)
 		}
@@ -113,4 +113,72 @@ func TestDockerfileContinuationLineJoining(t *testing.T) {
 	if has(analyze(Dockerfile{}, "Dockerfile", body), "drift.dockerfile.remote-exec") == nil {
 		t.Error("continuation join failed; remote-exec not detected")
 	}
+}
+
+func TestDockerfileRules(t *testing.T) {
+	const (
+		unpinned = "drift.dockerfile.unpinned-base"
+		addURL   = "drift.dockerfile.add-url"
+		remote   = "drift.dockerfile.remote-exec"
+		root     = "drift.dockerfile.root-user"
+	)
+	const from = "FROM alpine:3.20\nUSER app\n"
+	for _, tc := range []struct {
+		name, body string
+		want       []string
+	}{
+		{"platform flag is not the image", "FROM --platform=$BUILDPLATFORM golang:1.25\nUSER app\n", nil},
+		{"platform flag, unpinned image", "FROM --platform=linux/amd64 golang\nUSER app\n", []string{unpinned}},
+		{"scratch cannot be pinned", "FROM scratch\nUSER 1000\n", nil},
+		{"stage reference", "FROM golang:1.25 AS Build\nFROM build\nUSER app\n", nil},
+		{"user inherited from stage", "FROM alpine:3.20 AS base\nUSER app\nFROM base\n", nil},
+		{"root inherited from stage", "FROM alpine:3.20 AS base\nUSER root\nFROM base\n", []string{root}},
+		{"user of an unrelated stage", "FROM alpine:3.20 AS a\nUSER app\nFROM alpine:3.20\n", []string{root}},
+		{"quoted root", "FROM alpine:3.20\nUSER \"root\"\n", []string{root}},
+		{"arg default pinned", "ARG V=1.25\nFROM golang:${V}\nUSER app\n", nil},
+		{"arg default latest", "ARG V=latest\nFROM golang:$V\nUSER app\n", []string{unpinned}},
+		{"arg default whole image", "ARG BASE=\"alpine:3.20\"\nFROM ${BASE}\nUSER app\n", nil},
+		{"arg inline default", "ARG V\nFROM golang:${V:-latest}\nUSER app\n", []string{unpinned}},
+		{"arg without default", "ARG BASE\nFROM $BASE\nUSER app\n", nil},
+		{"tab after keyword", "FROM\talpine\nUSER\tapp\n", []string{unpinned}},
+
+		{"comment inside continuation", from + "RUN curl https://x/y \\\n  # why\n  | sh\n", []string{remote}},
+		{"blank line inside continuation", from + "RUN curl https://x/y \\\n\n  | sh\n", []string{remote}},
+		{"crlf", "FROM alpine:3.20\r\nUSER app\r\nRUN curl https://x/y \\\r\n | sh\r\n", []string{remote}},
+		{"sudo with options", from + "RUN curl -fsSL https://x/y | sudo -E bash -\n", []string{remote}},
+		{"sudo as user", from + "RUN curl https://x/y | sudo -u root bash\n", []string{remote}},
+		{"shell by path", from + "RUN wget -qO- https://x/y | /bin/sh\n", []string{remote}},
+		{"assignment before shell", from + "RUN curl https://x/y | VERSION=1 sh -\n", []string{remote}},
+		{"pipe into something else", from + "RUN curl https://x/y | tar xz\n", nil},
+		{"or, not pipe", from + "RUN curl https://x/y || sh fallback.sh\n", nil},
+
+		{"heredoc body is not instructions", from + "RUN python3 <<EOF\nfrom os import path\nuser = 1\nEOF\n", nil},
+		{"heredoc run by the shell", from + "RUN <<EOF\nset -e\ncurl https://x/y | sh\nEOF\n", []string{remote}},
+		{"heredoc with tabs and quotes", from + "RUN bash <<-'EOF'\n\tcurl https://x/y | sh\n\tEOF\nUSER root\n", []string{remote, root}},
+		{"heredoc written to a file", from + "RUN cat <<EOF > notes\ncurl https://x/y | sh\nEOF\n", nil},
+		{"copy heredocs", from + "COPY <<a <<b /etc/\nFROM x\na\nUSER root\nb\n", nil},
+		{"shift is not a heredoc", from + "RUN echo $((1<<N)) && echo <<nope\nUSER root\n", []string{root}},
+
+		{"add with flags", from + "ADD --chown=1:1 https://x/y /y\n", []string{addURL}},
+		{"add with checksum", from + "ADD --checksum=sha256:00 https://x/y /y\n", nil},
+		{"add json form", from + "ADD [\"https://x/y\", \"/y\"]\n", []string{addURL}},
+		{"add second source", from + "ADD a https://x/y /y/\n", []string{addURL}},
+	} {
+		if got := ruleIDs(analyze(Dockerfile{}, "Dockerfile", tc.body)); !slices.Equal(got, tc.want) {
+			t.Errorf("%s: rules = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func FuzzDockerfile(f *testing.F) {
+	f.Add("FROM a AS b\nRUN <<EOF\nx\nEOF\nFROM b\n")
+	f.Add("ARG A=${B:-c}\nFROM $A\\\n#\n")
+	f.Fuzz(func(t *testing.T, body string) {
+		lines := len(body) + 1
+		for _, x := range analyze(Dockerfile{}, "Dockerfile", body) {
+			if x.Location.StartLine < 1 || x.Location.StartLine > lines {
+				t.Fatalf("line %d out of range", x.Location.StartLine)
+			}
+		}
+	})
 }

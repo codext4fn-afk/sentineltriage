@@ -150,10 +150,10 @@ SARIF results carry `security-severity` scores, so GitHub ranks them as critical
 
 | Rule | Severity | Detects | ATT&CK |
 |---|---|---|---|
-| `drift.dockerfile.unpinned-base` | medium | `FROM` with no tag or the `latest` tag (digest-pinned images pass) | |
-| `drift.dockerfile.add-url` | medium | `ADD` from a remote URL | |
+| `drift.dockerfile.unpinned-base` | medium | `FROM` with no tag or the `latest` tag. Digest-pinned images, `scratch`, and earlier build stages pass | |
+| `drift.dockerfile.add-url` | medium | `ADD` from a remote URL without `--checksum` | |
 | `drift.dockerfile.remote-exec` | medium | `curl`/`wget` piped into a shell | T1059.004 |
-| `drift.dockerfile.root-user` | high | Final stage has no non-root `USER` | T1611 |
+| `drift.dockerfile.root-user` | high | Final stage neither sets nor inherits a non-root `USER` | T1611 |
 | `drift.k8s.privileged` | critical | `privileged: true` | T1611 |
 | `drift.k8s.host-pid` / `host-network` / `host-ipc` | high | Pod shares a host namespace | T1611 |
 | `drift.k8s.dangerous-capability` | high | Adds `SYS_ADMIN`, `NET_ADMIN`, `SYS_PTRACE`, `ALL`, ... | T1611 |
