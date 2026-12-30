@@ -157,7 +157,7 @@ SARIF results carry `security-severity` scores, so GitHub ranks them as critical
 | `drift.k8s.privileged` | critical | `privileged: true` | T1611 |
 | `drift.k8s.host-pid` / `host-network` / `host-ipc` | high | Pod shares a host namespace | T1611 |
 | `drift.k8s.dangerous-capability` | high | Adds `SYS_ADMIN`, `NET_ADMIN`, `SYS_PTRACE`, `ALL`, ... | T1611 |
-| `drift.k8s.run-as-root` | medium | `runAsNonRoot` unset and no non-zero `runAsUser` | |
+| `drift.k8s.run-as-root` | medium | `runAsNonRoot` unset and no non-zero `runAsUser`, on the container or its pod | |
 | `drift.k8s.privilege-escalation` | medium | `allowPrivilegeEscalation` unset or true | |
 | `headers.missing-csp` | high | No `Content-Security-Policy` | |
 | `headers.missing-hsts` | high | No `Strict-Transport-Security` | |
@@ -165,7 +165,7 @@ SARIF results carry `security-severity` scores, so GitHub ranks them as critical
 | `headers.missing-frame-options` | medium | No `X-Frame-Options` or CSP `frame-ancestors` | |
 | `headers.missing-referrer-policy` | low | No `Referrer-Policy` | |
 
-Kubernetes checks cover Pod, Deployment, StatefulSet, DaemonSet, ReplicaSet, Job, CronJob, and ReplicationController, including multi-document files. Header checks run on Netlify `_headers` and `netlify.toml`, `vercel.json`, and on nginx and Apache configuration and `.htaccess` files that already set response headers.
+Kubernetes checks cover Pod, Deployment, StatefulSet, DaemonSet, ReplicaSet, Job, CronJob, and ReplicationController, including multi-document files, `kind: List`, and values set through anchors and merge keys. Header checks run on Netlify `_headers` and `netlify.toml`, `vercel.json`, and on nginx and Apache configuration and `.htaccess` files that already set response headers.
 
 ### Host engine: Windows
 

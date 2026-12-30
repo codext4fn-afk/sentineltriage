@@ -1,6 +1,7 @@
 package drift
 
 import (
+	"bytes"
 	"path"
 	"strings"
 
@@ -35,7 +36,10 @@ func (Kubernetes) Applies(rel string) bool {
 
 // Analyze implements audit.Analyzer.
 func (k Kubernetes) Analyze(f walker.File, emit func(finding.Finding)) {
-	dec := yaml.NewDecoder(strings.NewReader(string(f.Content)))
+	if !mayHoldWorkload(f.Content) {
+		return
+	}
+	dec := yaml.NewDecoder(bytes.NewReader(f.Content))
 	for {
 		var doc yaml.Node
 		if err := dec.Decode(&doc); err != nil {
@@ -48,16 +52,64 @@ func (k Kubernetes) Analyze(f walker.File, emit func(finding.Finding)) {
 		if root == nil || root.Kind != yaml.MappingNode {
 			continue
 		}
-		kind := scalar(mapGet(root, "kind"))
-		if !workloadKinds[kind] {
+		if scalar(mapGet(root, "kind")) == "List" {
+			// What "kubectl get -o yaml" writes for more than one object.
+			for _, item := range seq(mapGet(root, "items")) {
+				k.inspect(f.Rel, item, emit)
+			}
 			continue
 		}
-		k.inspect(f.Rel, kind, root, emit)
+		k.inspect(f.Rel, root, emit)
 	}
 }
 
+// mayHoldWorkload reports whether content could define a workload, so that
+// CRDs, CI pipelines, and other YAML skip the parser, which dominates the cost
+// of an audit. It must never rule out a real manifest: any "kind" whose value
+// is not plainly some other word sends the file to the parser.
+func mayHoldWorkload(content []byte) bool {
+	// Escapes can spell a key or value without its letters appearing.
+	if bytes.Contains(content, []byte(`\x`)) || bytes.Contains(content, []byte(`\u`)) || bytes.Contains(content, []byte(`\U`)) {
+		return true
+	}
+	key := []byte("kind")
+	for rest := content; ; {
+		i := bytes.Index(rest, key)
+		if i < 0 {
+			return false
+		}
+		before := bytes.TrimRight(rest[:i], " \t\r\n\"'")
+		rest = rest[i+len(key):]
+		v := bytes.TrimLeft(bytes.TrimLeft(rest, `"'`), " \t")
+		switch {
+		case bytes.HasSuffix(before, []byte("?")):
+			return true // explicit "? kind" key; the colon may be lines away
+		case len(v) == 0 || v[0] != ':':
+			continue
+		}
+		v = bytes.TrimLeft(v[1:], " \t\r\n")
+		v = bytes.TrimLeft(v, `"'`)
+		n := 0
+		for n < len(v) && isWordByte(v[n]) {
+			n++
+		}
+		if n == 0 || workloadKinds[string(v[:n])] {
+			return true
+		}
+	}
+}
+
+func isWordByte(c byte) bool {
+	return 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9'
+}
+
 // inspect walks from a workload root to its pod spec and container list.
-func (k Kubernetes) inspect(rel, kind string, root *yaml.Node, emit func(finding.Finding)) {
+// Objects of any other kind are ignored.
+func (k Kubernetes) inspect(rel string, root *yaml.Node, emit func(finding.Finding)) {
+	kind := scalar(mapGet(root, "kind"))
+	if !workloadKinds[kind] {
+		return
+	}
 	name := scalar(mapGet(descend(root, "metadata"), "name"))
 	podSpec := podSpecOf(kind, root)
 	if podSpec == nil {
@@ -68,7 +120,7 @@ func (k Kubernetes) inspect(rel, kind string, root *yaml.Node, emit func(finding
 	k.checkPodSpec(ctx, podSpec, emit)
 	for _, field := range []string{"containers", "initContainers", "ephemeralContainers"} {
 		for _, c := range seq(mapGet(podSpec, field)) {
-			k.checkContainer(ctx, c, emit)
+			k.checkContainer(ctx, c, mapGet(podSpec, "securityContext"), emit)
 		}
 	}
 }
@@ -106,9 +158,17 @@ func (Kubernetes) checkPodSpec(id identity, spec *yaml.Node, emit func(finding.F
 	}
 }
 
-func (Kubernetes) checkContainer(id identity, c *yaml.Node, emit func(finding.Finding)) {
+func (Kubernetes) checkContainer(id identity, c, podSC *yaml.Node, emit func(finding.Finding)) {
 	cname := scalar(mapGet(c, "name"))
 	sc := mapGet(c, "securityContext")
+	// runAsNonRoot and runAsUser may be set on the pod, and apply to every
+	// container that does not set its own.
+	inherited := func(key string) *yaml.Node {
+		if n := mapGet(sc, key); n != nil {
+			return n
+		}
+		return mapGet(podSC, key)
+	}
 	anchor := func(preferred *yaml.Node) *yaml.Node {
 		if preferred != nil {
 			return preferred
@@ -136,8 +196,8 @@ func (Kubernetes) checkContainer(id identity, c *yaml.Node, emit func(finding.Fi
 
 	// runAsNonRoot defaults to false, so absence is itself the weakness; the
 	// finding anchors on the securityContext, or the container, when absent.
-	if runAsNonRoot := mapGet(sc, "runAsNonRoot"); !isTrue(runAsNonRoot) {
-		if uid := mapGet(sc, "runAsUser"); scalar(uid) != "0" && uid != nil {
+	if runAsNonRoot := inherited("runAsNonRoot"); !isTrue(runAsNonRoot) {
+		if uid := inherited("runAsUser"); scalar(uid) != "0" && uid != nil {
 			// An explicit non-zero runAsUser is an acceptable alternative.
 		} else {
 			emit(withContainer(afind.New("drift.k8s.run-as-root",
@@ -188,26 +248,72 @@ func podSpecOf(kind string, root *yaml.Node) *yaml.Node {
 }
 
 // --- yaml.Node navigation helpers ---
+//
+// Every helper sees through aliases and returns the node they point at, since
+// kubectl expands anchors before it applies a manifest.
 
 func documentRoot(n *yaml.Node) *yaml.Node {
 	if n.Kind == yaml.DocumentNode && len(n.Content) > 0 {
-		return n.Content[0]
+		return deref(n.Content[0])
 	}
 	return n
 }
 
-// mapGet returns the value node for key in a mapping node, or nil.
+// deref follows an alias to its anchor. An anchor is never itself an alias.
+func deref(n *yaml.Node) *yaml.Node {
+	if n != nil && n.Kind == yaml.AliasNode {
+		return n.Alias
+	}
+	return n
+}
+
+// mapGet returns the value node for key in a mapping node, or nil. Keys pulled
+// in with "<<" are found too, after the mapping's own.
 func mapGet(n *yaml.Node, key string) *yaml.Node {
-	if n == nil || n.Kind != yaml.MappingNode {
+	return lookup(n, key, nil)
+}
+
+// lookup implements mapGet. merged holds the mappings already searched through
+// a merge key: anchors can refer to each other in ways that would otherwise
+// loop or blow up exponentially.
+func lookup(n *yaml.Node, key string, merged map[*yaml.Node]bool) *yaml.Node {
+	n = deref(n)
+	if n == nil || n.Kind != yaml.MappingNode || merged[n] {
 		return nil
 	}
+	hasMerge := false
 	for i := 0; i+1 < len(n.Content); i += 2 {
 		if n.Content[i].Value == key {
-			return n.Content[i+1]
+			return deref(n.Content[i+1])
+		}
+		hasMerge = hasMerge || isMerge(n.Content[i])
+	}
+	if !hasMerge {
+		return nil
+	}
+	if merged == nil {
+		merged = map[*yaml.Node]bool{}
+	}
+	merged[n] = true
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		if !isMerge(n.Content[i]) {
+			continue
+		}
+		from := deref(n.Content[i+1])
+		sources := []*yaml.Node{from}
+		if from.Kind == yaml.SequenceNode {
+			sources = from.Content
+		}
+		for _, src := range sources {
+			if v := lookup(src, key, merged); v != nil {
+				return v
+			}
 		}
 	}
 	return nil
 }
+
+func isMerge(key *yaml.Node) bool { return key.Tag == "!!merge" }
 
 // descend follows a chain of mapping keys.
 func descend(n *yaml.Node, keys ...string) *yaml.Node {
@@ -221,6 +327,7 @@ func descend(n *yaml.Node, keys ...string) *yaml.Node {
 }
 
 func seq(n *yaml.Node) []*yaml.Node {
+	n = deref(n)
 	if n == nil || n.Kind != yaml.SequenceNode {
 		return nil
 	}
@@ -228,13 +335,25 @@ func seq(n *yaml.Node) []*yaml.Node {
 }
 
 func scalar(n *yaml.Node) string {
+	n = deref(n)
 	if n == nil || n.Kind != yaml.ScalarNode {
 		return ""
 	}
 	return n.Value
 }
 
-// isTrue reports whether n is a scalar YAML true.
+// isTrue reports whether n is a scalar YAML true. Kubernetes reads manifests
+// with YAML 1.1 rules, under which a bare yes, y, or on is also true.
 func isTrue(n *yaml.Node) bool {
-	return n != nil && n.Kind == yaml.ScalarNode && strings.EqualFold(n.Value, "true")
+	n = deref(n)
+	if n == nil || n.Kind != yaml.ScalarNode {
+		return false
+	}
+	switch strings.ToLower(n.Value) {
+	case "true":
+		return true
+	case "yes", "y", "on":
+		return n.Style&(yaml.SingleQuotedStyle|yaml.DoubleQuotedStyle) == 0
+	}
+	return false
 }
