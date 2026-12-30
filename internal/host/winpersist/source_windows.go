@@ -5,6 +5,7 @@ package winpersist
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -224,5 +225,10 @@ func readCapped(p string) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
-	return io.ReadAll(io.LimitReader(f, maxTaskBytes))
+	data, err := io.ReadAll(io.LimitReader(f, maxTaskBytes+1))
+	if err == nil && len(data) > maxTaskBytes {
+		// Cut short it would not parse, and would be dropped as malformed.
+		return nil, fmt.Errorf("task definition exceeds %d bytes", maxTaskBytes)
+	}
+	return data, err
 }

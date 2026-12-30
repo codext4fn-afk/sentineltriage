@@ -271,9 +271,9 @@ type verdict struct {
 
 var (
 	rePowerShell = regexp.MustCompile(`\b(powershell|pwsh)(\.exe)?\b`)
-	// Any unambiguous prefix of -EncodedCommand is accepted by PowerShell.
-	rePSEncoded  = regexp.MustCompile(`\s-e(c|nc|nco|ncod|ncode|ncoded|ncodedc\w*)?\s`)
-	rePSHidden   = regexp.MustCompile(`\s-w(i|in|ind|indo|indow|indows|indowst\w*)?\s+h(i|id|idd|idde|idden)?\b`)
+	// PowerShell accepts any prefix of -EncodedCommand, and "/" for the dash.
+	rePSEncoded  = regexp.MustCompile(`\s[-/]e(c|n|nc|nco|ncod|ncode|ncoded|ncodedc\w*)?\s`)
+	rePSHidden   = regexp.MustCompile(`\s[-/]w(i|in|ind|indo|indow|indows|indowst\w*)?\s+h(i|id|idd|idde|idden)?\b`)
 	rePSDownload = regexp.MustCompile(`frombase64string|downloadstring|downloadfile|invoke-expression|\biex\b|net\.webclient|invoke-webrequest|\biwr\b`)
 	reMshta      = regexp.MustCompile(`\bmshta(\.exe)?\b`)
 	reRegsvr32   = regexp.MustCompile(`\bregsvr32(\.exe)?\b.*(/i:\s*https?:|scrobj\.dll)`)
@@ -304,9 +304,12 @@ func classifyCommand(cmd string) (verdict, bool) {
 	return verdict{}, false
 }
 
+var windowsDir = regexp.MustCompile(`^([a-z]:/win\w*|%systemroot%|%windir%)/(system32/|syswow64/)?$`)
+
 // unexpectedEntries splits a comma-separated Winlogon value and returns the
-// entries whose file name is not want. Paths and the trailing comma Windows
-// writes after userinit.exe are tolerated.
+// entries that are not want itself. A path into the Windows directory and the
+// trailing comma Windows writes after userinit.exe are tolerated; the same file
+// name anywhere else is an impostor.
 func unexpectedEntries(value, want string) []string {
 	var extra []string
 	for _, part := range strings.Split(value, ",") {
@@ -314,8 +317,8 @@ func unexpectedEntries(value, want string) []string {
 		if p == "" {
 			continue
 		}
-		base := strings.ToLower(path.Base(strings.ReplaceAll(p, `\`, "/")))
-		if base != want {
+		dir, base := path.Split(strings.ToLower(strings.ReplaceAll(p, `\`, "/")))
+		if base != want || dir != "" && !windowsDir.MatchString(dir) {
 			extra = append(extra, p)
 		}
 	}
@@ -409,7 +412,7 @@ func clip(s string) string {
 	const limit = 200
 	s = strings.Join(strings.Fields(s), " ")
 	if len(s) > limit {
-		return s[:limit] + "..."
+		return finding.Truncate(s, limit) + "..."
 	}
 	return s
 }
