@@ -50,6 +50,8 @@ func TestLoadRejects(t *testing.T) {
 		"bad duration":      "version: 1\nbudget: soon\n",
 		"bad severity":      "version: 1\nfail_on: severe\n",
 		"coverage range":    "version: 1\nmin_coverage: 1.5\n",
+		"coverage nan":      "version: 1\nmin_coverage: .nan\n",
+		"exclude pattern":   "version: 1\nengines:\n  audit:\n    exclude: [\"[abc\"]\n",
 		"no engines":        "version: 1\nengines: {host: {enabled: false}, audit: {enabled: false}}\n",
 		"unknown format":    "version: 1\noutput: {formats: [pdf]}\n",
 		"multi document":    "version: 1\n---\nversion: 1\n",

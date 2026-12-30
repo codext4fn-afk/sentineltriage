@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"time"
 
 	"go.yaml.in/yaml/v3"
@@ -191,7 +192,8 @@ func (c *Config) Validate() error {
 	if !c.FailOn.Valid() {
 		errs = append(errs, fmt.Errorf("invalid fail_on %v", c.FailOn))
 	}
-	if c.MinCoverage < 0 || c.MinCoverage > 1 {
+	// Written so that NaN, which YAML and strconv both accept, is rejected too.
+	if !(c.MinCoverage >= 0 && c.MinCoverage <= 1) {
 		errs = append(errs, errors.New("min_coverage must be between 0 and 1"))
 	}
 	if !c.Engines.Host.Enabled && !c.Engines.Audit.Enabled {
@@ -203,6 +205,11 @@ func (c *Config) Validate() error {
 		}
 		if c.Engines.Audit.MaxFileBytes <= 0 {
 			errs = append(errs, errors.New("engines.audit.max_file_bytes must be positive"))
+		}
+		for _, pat := range c.Engines.Audit.Exclude {
+			if _, err := path.Match(pat, ""); err != nil {
+				errs = append(errs, fmt.Errorf("engines.audit.exclude: bad pattern %q", pat))
+			}
 		}
 	}
 	for _, f := range c.Output.Formats {
