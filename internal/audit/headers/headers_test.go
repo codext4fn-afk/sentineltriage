@@ -79,3 +79,22 @@ func TestVercelJSONDetected(t *testing.T) {
 		t.Error("missing CSP not detected in vercel.json")
 	}
 }
+
+func TestCommentsAndReportOnlyDoNotCount(t *testing.T) {
+	body := `server {
+    # add_header Strict-Transport-Security "max-age=1";
+    add_header Content-Security-Policy-Report-Only "frame-ancestors 'none'";
+}`
+	fs := run("nginx.conf", body)
+	for _, want := range []string{"headers.missing-csp", "headers.missing-hsts"} {
+		if !slices.Contains(rules(fs), want) {
+			t.Errorf("missing %s; got %v", want, rules(fs))
+		}
+	}
+	if len(fs) > 0 && fs[0].Location.StartLine != 3 {
+		t.Errorf("anchored on line %d, want the first active directive on 3", fs[0].Location.StartLine)
+	}
+	if fs := run("app.conf", "# add_header X-Frame-Options DENY;\nlisten 80;\n"); len(fs) != 0 {
+		t.Errorf("a commented directive made the file relevant: %v", rules(fs))
+	}
+}
