@@ -173,3 +173,16 @@ func TestFitTruncatesWithEllipsis(t *testing.T) {
 		t.Errorf("pad = %q", got)
 	}
 }
+
+func TestControlCharactersAreNotEmitted(t *testing.T) {
+	s := sample(1)
+	s.Result.Findings[0].Location.Path = "a\x1b[2Jb\r\u202e\u009bc"
+	var out bytes.Buffer
+	(&Plain{Out: &out, Progress: &out, Width: 200}).Summary(*s)
+	if strings.ContainsAny(out.String(), "\x1b\r\u202e\u009b") {
+		t.Errorf("control characters reached the terminal: %q", out.String())
+	}
+	if !strings.Contains(out.String(), "a\ufffd[2Jb") {
+		t.Error("path is no longer shown")
+	}
+}

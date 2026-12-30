@@ -3,6 +3,7 @@ package ui
 import (
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -93,15 +94,27 @@ func (l line) restyle(st sty) line {
 func (l line) render(color bool) string {
 	var b strings.Builder
 	for _, s := range l {
+		txt := strings.Map(printable, s.text)
 		if !color || s.st == (sty{}) {
-			b.WriteString(s.text)
+			b.WriteString(txt)
 			continue
 		}
 		b.WriteString(sgr(s.st))
-		b.WriteString(s.text)
+		b.WriteString(txt)
 		b.WriteString("\x1b[0m")
 	}
 	return b.String()
+}
+
+// printable replaces characters a terminal would act on. File names and
+// evidence come from the scanned tree, which could otherwise use them to
+// recolor, overwrite, or reorder the output. The replacement is one cell wide,
+// so the layout is unaffected.
+func printable(r rune) rune {
+	if unicode.IsControl(r) || unicode.Is(unicode.Bidi_Control, r) {
+		return utf8.RuneError
+	}
+	return r
 }
 
 func sgr(st sty) string {
